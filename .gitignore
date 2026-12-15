@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Local runtime. This directory can hold keys or decrypted databases.
+.testhome/
+*.decrypted.db
+keys.json
+
+# Exported chats stay local.
+微信导出_*
+真实消息测试/
+导出示例/
+
+# This checkout already has its own git repository.
+wechat-exporter-mac/
