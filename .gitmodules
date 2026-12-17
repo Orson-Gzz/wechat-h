@@ -1,0 +1,3 @@
+[submodule "wechat-exporter-mac"]
+	path = wechat-exporter-mac
+	url = https://github.com/qwe11223/wechat-exporter-mac.git
