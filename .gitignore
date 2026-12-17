@@ -20,3 +20,6 @@ keys.json
 
 # This checkout already has its own git repository.
 wechat-exporter-mac/
+
+# Local Cursor conversation exports
+/WeChat Pi agent automation - *.txt
