@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -186,6 +187,8 @@ def read_since(conn, table: str, layout: Layout, contact: Contact, owner: str, s
     except Exception:
         name2id = {}
     wanted = ["local_id", "create_time", "type", "content", "status", "server_id"]
+    if contact.is_group:
+        wanted.append("source")
     wanted += ["sender_id", "content_ct"] if layout.version == "v4" else ["des"]
     present = [(key, cm.get(key)) for key in wanted]
     sel = ", ".join(q(col) if col else "NULL" for _, col in present)
@@ -225,7 +228,15 @@ def read_since(conn, table: str, layout: Layout, contact: Contact, owner: str, s
                 msg.is_sender = sid_int in (None, 0)
         else:
             msg.is_sender = bool(cell("des")) if cell("des") is not None else False
-        out.append(message_parser.parse(msg, contact.is_group))
+        msg = message_parser.parse(msg, contact.is_group)
+        if contact.is_group and owner:
+            source = db_reader._maybe_decompress(cell("source"), None)
+            match = re.search(r"<atuserlist>(.*?)</atuserlist>", source, re.S)
+            if match:
+                ids = match.group(1).strip().removeprefix("<![CDATA[").removesuffix("]]>")
+                if ids.strip():
+                    msg.extra["mentioned_me"] = owner in {uid.strip() for uid in ids.split(",")}
+        out.append(msg)
     return out
 
 
@@ -341,12 +352,14 @@ class Watcher:
                 content = content[:4000]
             if not one_line(chat_name) or not sender_name or not content:
                 continue
-            sys.stdout.write(json.dumps({
+            self.on_message(username, contact, msg, {
                 "to": one_line(chat_name),
                 "sender": sender_name,
                 "content": content,
-            }, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            })
+
+    def on_message(self, username, contact, msg, event):
+        print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def scan_user(self, layout: Layout, username: str) -> None:
         digest = hashlib.md5(username.encode("utf-8")).hexdigest()
