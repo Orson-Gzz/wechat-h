@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """macOS 微信：python3 wechat_send.py '{"to":"联系人备注","content":"你好"}'"""
 import argparse
+import base64
+import io
 import fcntl
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+
+from PIL import Image
 
 BUNDLE = "com.tencent.xinWeChat"
-SEARCH, RESULT, EDITOR = (144, 65), (152, 142), (354, 970)
+EDITOR = (375, 900)
 DRIVER = shutil.which("cua-driver") or str(Path.home() / ".local/bin/cua-driver")
 SESSION = "wx-" + uuid.uuid4().hex[:12]
 
@@ -21,7 +25,7 @@ def cua(tool, **args):
     # 通过 stdin 传参，避免把消息写入 cua-driver 的命令行。
     p = subprocess.run([DRIVER, "call", tool], capture_output=True, timeout=30,
                        input=json.dumps(dict(args, session=SESSION)).encode())
-    if not p.stdout or (p.returncode and tool != "bring_to_front"):
+    if not p.stdout or p.returncode:
         raise RuntimeError(f"CUA {tool} 调用失败，检查 cua-driver status 和系统权限")
     data = json.loads(p.stdout)
     if data.get("ok") is False or data.get("error"):
@@ -29,10 +33,10 @@ def cua(tool, **args):
     return data
 
 
-def mac(script):
+def mac(script, payload=None):
     return json.loads(subprocess.run(
         ["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
-        capture_output=True, check=True, timeout=45).stdout)
+        input=payload, capture_output=True, check=True, timeout=45).stdout)
 
 
 def target(w):
@@ -43,14 +47,7 @@ def windows(**args):
     return cua("list_windows", **args)["windows"]
 
 
-def active():
-    pid = next((a["pid"] for a in cua("list_apps")["apps"] if a["active"]), None)
-    if not pid:
-        raise RuntimeError("未能确定前台应用")
-    return pid
-
-
-def initialize():
+def initialize(*, resize=False):
     def main_window():
         matches = [w for w in windows(app=BUNDLE)
                    if w["layer"] == 0 and w["title"] in ("微信", "WeChat")
@@ -60,13 +57,6 @@ def initialize():
         return matches[0] if matches else None
 
     w = main_window()
-    if not w:
-        cua("launch_app", bundle_id=BUNDLE)
-        for _ in range(20):
-            time.sleep(.25)
-            w = main_window()
-            if w:
-                break
     if not w:
         raise RuntimeError("未找到微信主窗口，请先登录微信")
     # AppKit 原点在左下角，CUA 的原点在左上角。全屏窗口可能覆盖 Dock。
@@ -80,6 +70,8 @@ def initialize():
                 and b["width"] >= rect["width"]-2 and b["height"] >= rect["height"]-2)
 
     if not maximized(w["bounds"]):
+        if not resize:
+            raise RuntimeError("请先使用 --init 最大化微信窗口")
         cua("set_window_frame", **target(w), **rect)
         time.sleep(.25)
         new = main_window()
@@ -89,9 +81,9 @@ def initialize():
     return w
 
 
-def snapshot(w):
+def snapshot(w, limit=0):
     s = cua("get_window_state", **target(w), include_accessibility_tree=False,
-            max_image_dimension=0, screenshot_format="jpeg")
+            max_image_dimension=limit, screenshot_format="jpeg")
     if not s.get("screenshot_frame_valid") or s["window_bounds"] != w["bounds"]:
         raise RuntimeError("窗口不可见或尺寸发生变化，已停止")
     return s
@@ -110,99 +102,118 @@ def hotkey(key):
     return {"hotkey": {"keys": ["cmd", key]}}
 
 
-def steps(w, *actions, front=False):
-    cua("run_steps", **target(w), steps=actions, delay_ms=100,
-        delivery_mode="foreground" if front else "background",
-        observe={"query": "AXWindow", "include_screenshot": False})
-
-
-def clipboard():
-    return cua("clipboard_read", include_text=True).get("text")
+def steps(w, *actions, delay_ms=80):
+    # 由调用方控制按键间隔，无需每次等待系统窗口变化或读取辅助功能树。
+    batch = [{tool: dict(args, post_action_wait="none")}
+             for action in actions for tool, args in action.items()]
+    cua("run_steps", **target(w), steps=batch, delay_ms=delay_ms,
+        delivery_mode="background", foreground_fallback=False)
 
 
 def copy(text):
     cua("clipboard_write", text=text)
-    if clipboard() != text:
-        raise RuntimeError("剪贴板校验失败")
 
 
-def popup(w):
-    # 微信 4.x 的搜索结果属于独立的浮动窗口。
-    for p in windows(pid=w["pid"]):
-        b = p["bounds"]
-        if (p["layer"] == 3 and p["is_on_screen"] and b["width"] >= 240
-                and b["x"] < RESULT[0] < b["x"]+b["width"]
-                and b["y"] < RESULT[1] < b["y"]+b["height"]):
-            return p
+# 只对内存中的窗口局部截图做本机识别。坐标单位为微信窗口内的点。
+VISION = """
+ObjC.import('Vision')
+const data=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+const request=$.VNRecognizeTextRequest.alloc.init
+request.recognitionLanguages=$(['zh-Hans','en-US'])
+request.usesLanguageCorrection=false
+const handler=$.VNImageRequestHandler.alloc.initWithDataOptions(data,$({}))
+if (!handler.performRequestsError($([request]),null)) throw Error('OCR failed')
+const out=[]
+for(let i=0;i<request.results.count;i++){
+ const r=request.results.objectAtIndex(i),box=r.boundingBox
+ out.push([ObjC.unwrap(r.topCandidates(1).firstObject.string),box.origin.x,box.origin.y,box.size.width,box.size.height])
+}
+JSON.stringify(out)
+"""
 
 
-@contextmanager
-def temporary_focus(w):
-    pid = active()
-    if pid == w["pid"]:
-        yield
-        return
-    candidates = [i for i in windows(pid=pid) if i["layer"] == 0 and i["is_on_screen"]
-                  and i["z_index"] is not None and i["bounds"]["height"] > 40]
-    previous = target(max(candidates, key=lambda i: i["z_index"])) if candidates else {"pid": pid}
-    try:
-        result = cua("bring_to_front", **target(w))
-        time.sleep(.65)
-        # macOS 全屏标题栏可能位于主窗口上方，必须确认实际键盘焦点。
-        if active() != w["pid"] or not result.get("exact_window_effect", {}).get("focused"):
-            raise RuntimeError("无法聚焦微信主窗口")
-        yield
-    finally:
-        if active() == w["pid"]:
-            restored = cua("bring_to_front", **previous)
-            time.sleep(.65)
-            if active() != pid or not restored.get("activated"):
-                raise RuntimeError("原窗口未恢复，已停止")
+def recognize(state, box):
+    bounds = state["window_bounds"]
+    sx = state["screenshot_width"] / bounds["width"]
+    sy = state["screenshot_height"] / bounds["height"]
+    x, y, right, bottom = box
+    data = io.BytesIO()
+    with Image.open(io.BytesIO(base64.b64decode(state["screenshot_png_b64"]))) as img:
+        img.crop((round(x*sx), round(y*sy), round(right*sx), round(bottom*sy))).save(data, "PNG")
+    for text, left, low, width, height in mac(VISION, data.getvalue()):
+        yield text.strip(), x + left*(right-x), y + (1-low-height/2)*(bottom-y)
+
+
+def group_title_matches(title, name):
+    # 微信会在群名后显示人数。只接受完整群名和单个数字后缀。
+    if not re.fullmatch(re.escape(name) + r"\s*(?:（\s*[0-9]+\s*）|\(\s*[0-9]+\s*\))", title):
+        return False
+    from wechat_watch import Watcher, one_line
+    watcher = Watcher()
+    if len(watcher.layouts) != 1:
+        return False
+    watcher.refresh_contacts(watcher.layouts[0])
+    matches = [c for c in watcher.contacts.values()
+               if one_line(c.display_name) in (name, title)]
+    return (len(matches) == 1 and matches[0].is_group
+            and one_line(matches[0].display_name) == name)
+
+
+def verify_title(state, name):
+    labels = [text for text, x, _ in recognize(state, (301, 5, 600, 46)) if x < 340]
+    if len(labels) != 1 or not (labels[0] == name or group_title_matches(labels[0], name)):
+        raise RuntimeError("未能核实当前聊天标题，已停止")
 
 
 def select_chat(w, name):
-    s = snapshot(w)
-    click(s, EDITOR)  # 在操作前检查坐标范围
-    steps(w, click(s, SEARCH))
-    panel = popup(w)
+    state = snapshot(w)
+    b = w["bounds"]
+    rows = []
+    # 分段识别可见列表，过滤消息预览所在的第二行。
+    for top in range(50, round(b["height"])-32, 390):
+        box = (110, top, 251, min(top+390, round(b["height"])))
+        for text, x, y in recognize(state, box):
+            if text == name and x < 128 and abs((y-75+32.5) % 65-32.5) < 10:
+                rows.append(y)
+    if len(rows) != 1:
+        raise RuntimeError("左侧可见列表没有唯一匹配项，已停止。请检查会话是否可见或重名")
+    # 微信再次点击已选中的行会关闭聊天。遇到选中底色先核对标题。
+    with Image.open(io.BytesIO(base64.b64decode(state["screenshot_png_b64"]))) as img:
+        r, g, blue = img.convert("RGB").getpixel((
+            round(113*img.width/b["width"]), round(rows[0]*img.height/b["height"])))
+    if g > r+50 and g > blue+20:
+        verify_title(state, name)
+        return state
+    steps(w, click(state, (b["x"]+143, b["y"]+rows[0])))
+    selected = snapshot(w)
+    verify_title(selected, name)
+    return selected
 
-    def choose(front):
-        if not popup(w):
-            raise RuntimeError("微信未显示搜索框弹窗")
-        copy(name)
-        steps(w, hotkey("a"), hotkey("v"), front=front)
-        time.sleep(0.2)  # 粘贴用户名后等待搜索结果
-        if not popup(w):
-            raise RuntimeError("搜索弹窗已关闭，未点击结果")
-        time.sleep(0.1)
-        # 搜索浮窗可能仍在，按屏幕坐标重新定位点击所属窗口。
-        result_window = popup(w) or w
-        steps(result_window, click(snapshot(result_window), RESULT))
-        time.sleep(0.1)
-        steps(w, click(snapshot(w), EDITOR))
 
-    if panel:
-        choose(False)
-    else:
-        with temporary_focus(w):
-            if not popup(w):
-                steps(w, click(snapshot(w), SEARCH), front=True)
-            choose(True)
+def has_editor_text(state):
+    # 短文字在整行宽图中容易被 Vision 忽略，先查看输入区左端。
+    top = round(state["window_bounds"]["height"]) - 137
+    for right in (500, min(1880, round(state["window_bounds"]["width"])-12)):
+        if any(recognize(state, (308, top, right, top+61))):
+            return True
+    return False
 
 
 def send(w, name, content, preview=False):
-    select_chat(w, name)
+    selected = select_chat(w, name)
     if preview:
-        return "已点击搜索结果和输入框，未核对联系人，未粘贴或发送正文"
+        return "已后台选中会话并核对标题，未输入或发送正文"
+    if has_editor_text(selected):
+        raise RuntimeError("输入区可能已有草稿，未输入或发送正文")
+    steps(w, click(selected, EDITOR))
     copy(content)
     steps(w, hotkey("v"))
-    # 全选复制回读，避免旧草稿、粘贴失败或剪贴板被改写时误发。
-    copy(uuid.uuid4().hex)
-    steps(w, hotkey("a"), hotkey("c"))
-    if clipboard() != content:
-        raise RuntimeError("输入框回读与正文不一致，未按回车，请检查草稿")
-    # 取消全选后只提交一次。即使 CUA 超时，也不自动重发。
-    steps(w, {"press_key": {"key": "right"}}, {"press_key": {"key": "return"}})
+    state = snapshot(w)
+    verify_title(state, name)
+    # 后台点击后输入焦点可能仍在其他控件。正文区没有文字时不提交。
+    if not has_editor_text(state):
+        raise RuntimeError("正文区未检测到文字，未发送，请检查草稿")
+    steps(w, {"press_key": {"key": "return"}})
     return "已向微信提交回车，未确认送达"
 
 
@@ -220,11 +231,11 @@ def parse(raw):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="通过 CUA 操作 macOS 微信，按坐标选择搜索结果，不核对联系人，默认实际发送")
+    parser = argparse.ArgumentParser(description="通过 CUA 操作 macOS 微信，仅选择左侧可见会话并核对标题，默认实际发送")
     parser.add_argument("json", nargs="?", help='JSON 字符串，或 - 从标准输入读取')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="只初始化窗口")
-    mode.add_argument("--preview", action="store_true", help="只定位聊天和输入框")
+    mode.add_argument("--preview", action="store_true", help="只选择会话并核对标题")
     args = parser.parse_args()
     if args.init == (args.json is not None):
         parser.error("请传入一条 JSON，或单独使用 --init")
@@ -233,7 +244,7 @@ def main():
     with open(__file__, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            w = initialize()
+            w = initialize(resize=args.init)
             print("微信窗口已最大化" if args.init else send(w, name, content, args.preview))
         finally:
             cua("end_session")
